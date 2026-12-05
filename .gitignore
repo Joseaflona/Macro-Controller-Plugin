@@ -9,3 +9,6 @@ venv/
 .idea/
 Thumbs.db
 desktop.ini
+
+# Guardado temporal de la ventana
+*.tmp

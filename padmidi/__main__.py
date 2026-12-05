@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -14,23 +15,80 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.toml"
 
 
 class Rumbler:
-    """Pulsos de vibración no bloqueantes (para indicar el banco)."""
+    """Pulsos de vibración no bloqueantes, uno por lado del mando:
+    el motor izquierdo avisa de la mitad izquierda y el derecho de la derecha."""
 
     def __init__(self, pad: XInputPad):
         self.pad = pad
-        self.steps: list[tuple[float, float]] = []  # (instante, intensidad)
+        self.steps = {"L": [], "R": []}   # (instante, intensidad)
+        self.level = {"L": 0.0, "R": 0.0}
 
-    def pulses(self, count: int, now: float, on=0.07, off=0.09, strength=0.5) -> None:
-        self.steps = []
-        t = now
+    def pulses(self, side: str, count: int, now: float, on=0.07, off=0.09, strength=0.6) -> None:
+        steps, t = [], now
         for _ in range(count):
-            self.steps += [(t, strength), (t + on, 0.0)]
+            steps += [(t, strength), (t + on, 0.0)]
             t += on + off
+        self.steps[side] = steps
 
     def tick(self, now: float) -> None:
-        while self.steps and self.steps[0][0] <= now:
-            _, s = self.steps.pop(0)
-            self.pad.rumble(s, s)
+        changed = False
+        for side, steps in self.steps.items():
+            while steps and steps[0][0] <= now:
+                _, self.level[side] = steps.pop(0)
+                changed = True
+        if changed:
+            self.pad.rumble(self.level["L"], self.level["R"])
+
+
+def run_loop(engine: Engine, pad: XInputPad, midi: MidiOut | None, stop: threading.Event,
+             verbose: bool = False) -> None:
+    """Bucle de lectura del mando y envío MIDI. Corre hasta que `stop` se activa."""
+    cfg = engine.cfg
+    rumbler = Rumbler(pad)
+    period = 1.0 / cfg.rate_hz
+    side_name = {"L": "izquierda", "R": "derecha"}
+    connected = None
+    last = time.perf_counter()
+    high_res_timer(True)
+    try:
+        while not stop.is_set():
+            now = time.perf_counter()
+            dt = min(now - last, 0.1)
+            last = now
+
+            state = pad.read()
+            if state is None:
+                if connected is not False:
+                    print("Esperando mando... (conéctalo por USB)")
+                    engine.disconnected()
+                    connected = False
+                stop.wait(0.5)
+                last = time.perf_counter()
+                continue
+            if connected is not True:
+                print(f"Mando conectado (slot {pad.index}). Bancos: izquierda {engine.halves['L']}, "
+                      f"derecha {engine.halves['R']}")
+                connected = True
+
+            for ev in engine.update(state, dt):
+                if midi:
+                    midi.cc(ev.channel, ev.cc, ev.value)
+                if verbose:
+                    print(f"  ch{ev.channel:<2} CC{ev.cc:<3} = {ev.value:<3}  {ev.label}")
+
+            for side in engine.changed_sides:
+                n = engine.halves[side]
+                print(f"Mitad {side_name[side]}: banco {n} (canal MIDI {engine.channel(n)})")
+                if cfg.rumble:
+                    rumbler.pulses(side, n, now)
+            rumbler.tick(now)
+
+            remaining = period - (time.perf_counter() - now)
+            if remaining > 0:
+                time.sleep(remaining)
+    finally:
+        pad.rumble(0, 0)
+        high_res_timer(False)
 
 
 def main() -> int:
@@ -38,6 +96,7 @@ def main() -> int:
     ap.add_argument("-c", "--config", default=str(DEFAULT_CONFIG), help="ruta a config.toml")
     ap.add_argument("-p", "--port", help="puerto MIDI (sustituye al de config.toml)")
     ap.add_argument("--list", action="store_true", help="lista los puertos MIDI de salida")
+    ap.add_argument("--consola", action="store_true", help="sin ventana, solo consola")
     ap.add_argument("-m", "--monitor", action="store_true", help="muestra cada mensaje enviado")
     ap.add_argument("-l", "--learn", action="store_true",
                     help="modo aprendizaje: solo envía el control que más se mueve (para Ctrl+M)")
@@ -63,60 +122,32 @@ def main() -> int:
             print(e, file=sys.stderr)
             return 1
 
-    verbose = args.monitor or args.learn or args.dry_run
     pad = XInputPad(cfg.controller)
     engine = Engine(cfg)
-    rumbler = Rumbler(pad)
-    period = 1.0 / cfg.rate_hz
-
-    print(f"PadMIDI -> {midi.name if midi else '(dry-run, sin MIDI)'}")
-    print(f"{len(cfg.axes)} ejes, {len(cfg.buttons)} botones, {cfg.bank_count} banco(s)"
+    engine.learn = args.learn
+    verbose = args.monitor or args.learn or args.dry_run
+    port_name = midi.name if midi else "(dry-run, sin MIDI)"
+    print(f"PadMIDI -> {port_name} | {len(cfg.banks)} banco(s)"
           + (" | MODO APRENDIZAJE" if args.learn else ""))
-    print("Ctrl+C para salir.\n")
 
-    high_res_timer(True)
-    connected = None
-    last = time.perf_counter()
+    stop = threading.Event()
     try:
-        while True:
-            now = time.perf_counter()
-            dt = min(now - last, 0.1)
-            last = now
-
-            state = pad.read()
-            if state is None:
-                if connected is not False:
-                    print("Esperando mando... (conéctalo por USB)")
-                    connected = False
-                time.sleep(0.5)
-                last = time.perf_counter()
-                continue
-            if connected is not True:
-                print(f"Mando conectado (slot {pad.index}). Banco {engine.bank + 1}, canal MIDI {engine.channel}")
-                connected = True
-
-            for ev in engine.update(state, dt, learn=args.learn):
-                if midi:
-                    midi.cc(ev.channel, ev.cc, ev.value)
-                if verbose:
-                    print(f"  B{engine.bank + 1} ch{ev.channel:<2} CC{ev.cc:<3} = {ev.value:<3}  {ev.label}")
-
-            if engine.bank_changed:
-                print(f"Banco {engine.bank + 1} (canal MIDI {engine.channel})")
-                if cfg.rumble:
-                    rumbler.pulses(engine.bank + 1, now)
-            rumbler.tick(now)
-
-            remaining = period - (time.perf_counter() - now)
-            if remaining > 0:
-                time.sleep(remaining)
+        if args.consola:
+            print("Ctrl+C para salir.\n")
+            run_loop(engine, pad, midi, stop, verbose)
+        else:
+            from .gui import App
+            loop = threading.Thread(target=run_loop, args=(engine, pad, midi, stop, verbose), daemon=True)
+            loop.start()
+            App(engine, Path(args.config), port_name).run()
+            stop.set()
+            loop.join(timeout=2)
     except KeyboardInterrupt:
         print("\nSaliendo.")
     finally:
-        pad.rumble(0, 0)
+        stop.set()
         if midi:
             midi.close()
-        high_res_timer(False)
     return 0
 
 

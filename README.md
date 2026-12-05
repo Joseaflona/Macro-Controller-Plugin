@@ -9,40 +9,58 @@ Solo necesita Python 3.11+ y no tiene dependencias externas.
 2. Conecta el mando por USB.
 3. Ejecuta `run.bat --list` y comprueba que aparece el puerto de loopMIDI.
 
+`run.bat` abre la ventana de PadMIDI. Con `run.bat --consola` funciona sin ventana.
+
+## Mitades y bancos
+
+El mando se divide en dos **mitades** que cambian de banco por separado:
+
+| | Mitad izquierda | Mitad derecha |
+|---|---|---|
+| Stick | stick izquierdo | stick derecho |
+| 4 botones | cruceta ↑ → ↓ ← | Y B A X |
+| Clic | LS | RS |
+| Banco siguiente | **LB** | **RB** |
+| Banco anterior | **LT** (gatillo) | **RT** (gatillo) |
+
+- Al arrancar hay **2 bancos**, uno en cada mitad. Con **+ Añadir banco** se crean más, hasta 8. Con solo 2 bancos, LB/LT/RB/RT no hacen nada.
+- Un banco no puede estar en las dos mitades a la vez: al cambiar, se salta el que tiene la otra mitad.
+- **Cada banco envía por su canal MIDI** (banco N = canal N) y con los mismos CC, esté en la mitad que esté. Lo mapeas una vez y funciona en los dos lados: en la izquierda los botones son la cruceta y en la derecha Y B A X (Y = ↑, B = →, A = ↓, X = ←).
+- Al cambiar de banco, el mando vibra en el lado que ha cambiado (N pulsos = banco N), y los controles que dejas "vuelven a reposo" como si soltaras el mando. Los knobs y toggles se quedan como estaban.
+
+| Hueco del banco | CC |
+|---|---|
+| Stick ← → | 20 (o → en throws), 21 (← en throws) |
+| Stick ↑ ↓ | 22 (o ↑ en throws), 23 (↓ en throws) |
+| Botón ↑ / → / ↓ / ← | 102 / 103 / 104 / 105 |
+| Clic del stick | 106 |
+
+## La ventana
+
+Muestra cada mitad en vivo y permite configurar el banco que tiene cada una. Los cambios se aplican al momento y se guardan solos en `config.toml`.
+
+- **Ejes**: modo **Centro 64** (pan), **Throws** (0 en reposo, un CC por dirección) o **Knob** (se queda donde lo dejas). También zona muerta, curva, mínimo, máximo, suavizado, velocidad (knob) e invertir.
+- **Botones**: **Hold** (on mientras pulsas) o **Toggle**.
+- **Nombres** para el banco y para cada control.
+- **Modo aprender** y **Siempre encima**.
+
 ## En Ableton
 
 1. Ve a *Preferences → Link, Tempo & MIDI*. En la fila **Input** de `loopMIDI Port`, activa **Remote**.
-2. Ejecuta `run.bat --learn`. En modo aprendizaje solo se envía el control que más se mueve, para que no se mapee el eje equivocado.
+2. En la ventana, marca **Modo aprender**: solo se envía el control que más se mueve, para que no se mapee el eje equivocado.
 3. En Ableton pulsa **Ctrl+M**, haz clic en un macro o parámetro y mueve el control del mando. Repite con el resto y pulsa Ctrl+M para salir.
-4. Cierra y usa `run.bat` normal (o `run.bat -m` para ver los mensajes).
-
-Para mapear varios bancos, cambia de banco con LB/RB antes de mapear. Cada banco envía por su propio canal MIDI, así que en Ableton cuentan como controles distintos.
-
-## Layout por defecto (`config.toml`)
-
-| Control | Modo | CC |
-|---|---|---|
-| Stick izq. ↑ ↓ → ← | throw: vuelve a 0 al soltar | 20, 21, 22, 23 |
-| Stick der. X / Y | knob relativo: se queda donde lo dejes | 24, 25 |
-| LT / RT | gatillo 0–127 | 26, 27 |
-| A, B, cruceta | momentáneo | 102, 103, 106–109 |
-| X, Y, clic de sticks | toggle | 104, 105, 110, 111 |
-| LB / RB | banco anterior / siguiente (vibra N veces = banco N) | — |
-
-Todo se edita en `config.toml`, donde cada opción viene explicada.
-
-**Bancos personalizados**: un bloque `[[bank]]` con `number = N` y sus `[[bank.axis]]` / `[[bank.button]]` sustituye, solo en ese banco, los controles que menciona. El resto se hereda del layout general. Por defecto, en el **banco 2** los ejes horizontales LX (CC22) y RX (CC24) están en modo pan: el centro del stick envía 64.
+4. Desmarca **Modo aprender**.
 
 ## Consejos
 
-- **Knobs relativos y el ratón**: si mueves con el ratón un parámetro mapeado a un knob relativo, el mando y Ableton se desincronizan. Pon *Takeover Mode = Value Scaling* en las preferencias MIDI de Ableton.
-- **Throws** (modo `positive` o `negative`): mapéalos a macros de envío de reverb o delay, a un filtro o a un "dry/wet" de un efecto glitch. Al soltar el stick vuelven solos.
-- Si mapeas un CC a un **macro de un Rack**, puedes ajustar el rango min/max de cada parámetro dentro del Rack.
+- **Knobs y el ratón**: si mueves con el ratón un parámetro mapeado a un knob, el mando y Ableton se desincronizan. Pon *Takeover Mode = Value Scaling* en las preferencias MIDI de Ableton.
+- **Throws**: mapéalos a envíos de reverb o delay, a un filtro o a un "dry/wet". Al soltar el stick vuelven solos.
+- Si cambias el modo de un eje, el mapeo sigue: centro 64 y knob usan el primer CC del eje, igual que la dirección →/↑ de los throws.
 
 ## Opciones
 
 ```
-run.bat [--list] [-m/--monitor] [-l/--learn] [--dry-run] [-p PUERTO] [-c CONFIG]
+run.bat [--consola] [--list] [-m/--monitor] [-l/--learn] [--dry-run] [-p PUERTO] [-c CONFIG]
 ```
 
 Tests: `py -m unittest discover -s tests`

@@ -1,189 +1,208 @@
 # ============================================================
 #  PadMIDI - configuración
-#  Tras editar, reinicia PadMIDI para aplicar los cambios.
+#  La ventana de PadMIDI reescribe este archivo al guardar:
+#  las notas que añadas a mano (líneas con #) se pierden.
+#
+#  Mitades: izquierda = stick izq + cruceta + clic LS
+#           derecha   = stick der + Y B A X + clic RS
+#  LB / RB = banco siguiente,  LT / RT = banco anterior.
+#  Cada banco envía por su canal MIDI (channel + número - 1)
+#  y con los mismos CC, esté en la mitad que esté:
+#    stick X: CC20 (derecha / valor)  CC21 (izquierda, throws)
+#    stick Y: CC22 (arriba / valor)   CC23 (abajo, throws)
+#    botones: arriba 102, derecha 103, abajo 104, izquierda 105, clic 106
+#
+#  Ejes  mode: "absolute" (centro 64), "throws" (0 en reposo,
+#              un CC por dirección), "relative" (knob, se queda)
+#  Botones mode: "momentary" (hold) o "toggle"
 # ============================================================
 
 [midi]
-port = "loopMIDI"   # parte del nombre del puerto MIDI virtual (ver: run.bat --list)
-channel = 1         # canal del banco 1. El banco 2 usa canal 2, etc.
+port = "loopMIDI"
+channel = 1
 
 [general]
-rate_hz = 250            # lecturas por segundo
-controller = "auto"      # "auto" o 0-3
+rate_hz = 250.0
+controller = "auto"
+rumble = true
 
-[banks]
-count = 4         # nº de bancos (cada uno en su canal MIDI = 4 x todos los controles)
-next = "RB"       # botón para el banco siguiente ("" = desactivado)
-prev = "LB"       # botón para el banco anterior
-rumble = true     # vibra N veces al cambiar al banco N
 
-# ------------------------------------------------------------
-#  EJES:  LX LY RX RY (sticks)   LT RT (gatillos)
-#
-#  mode:
-#    "absolute"  stick: centro = 64, extremos = 0/127.  gatillo: 0..127
-#    "positive"  solo la mitad positiva (arriba/derecha). En reposo = 0
-#    "negative"  solo la mitad negativa (abajo/izquierda). En reposo = 0
-#    "relative"  como un knob: el stick sube/baja el valor y se queda ahí
-#
-#  deadzone   0..0.95   zona muerta (evita ruido del stick)
-#  curve      1 = lineal, >1 = más control fino al principio, <1 = más brusco
-#  min / max  rango de salida (0..127). max < min invierte.
-#  invert     true/false
-#  smoothing  segundos de suavizado (0 = nada). Solo modos no relativos.
-#  speed      (relative) recorrido completo por segundo a tope de stick
-#  start      (relative) valor inicial 0..1
-# ------------------------------------------------------------
+[[bank]]
+number = 1
+name = "Banco 1"
 
-# Stick izquierdo: 4 "throws" que vuelven a 0 al soltar
-[[axis]]
-input = "LY"
-mode = "positive"
-cc = 20
+[bank.x]
+mode = "absolute"
+deadzone = 0.12
 curve = 1.5
+min = 0
+max = 127
+invert = false
 smoothing = 0.02
-label = "LS arriba"
-
-[[axis]]
-input = "LY"
-mode = "negative"
-cc = 21
-curve = 1.5
-smoothing = 0.02
-label = "LS abajo"
-
-[[axis]]
-input = "LX"
-mode = "positive"
-cc = 22
-curve = 1.5
-smoothing = 0.02
-label = "LS derecha"
-
-[[axis]]
-input = "LX"
-mode = "negative"
-cc = 23
-curve = 1.5
-smoothing = 0.02
-label = "LS izquierda"
-
-# Stick derecho: 2 knobs persistentes
-[[axis]]
-input = "RX"
-mode = "relative"
-cc = 24
 speed = 0.6
-curve = 2.0
-label = "RS knob X"
+start = 0.0
+label = "Paneo"
+label_neg = ""
 
-[[axis]]
-input = "RY"
-mode = "relative"
-cc = 25
+[bank.y]
+mode = "throws"
+deadzone = 0.12
+curve = 1.5
+min = 0
+max = 127
+invert = false
+smoothing = 0.02
 speed = 0.6
-curve = 2.0
-label = "RS knob Y"
+start = 0.0
+label = ""
+label_neg = ""
 
-# Gatillos
-[[axis]]
-input = "LT"
-cc = 26
-deadzone = 0.05
-smoothing = 0.01
-label = "LT"
+[bank.up]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
 
-[[axis]]
-input = "RT"
-cc = 27
-deadzone = 0.05
-smoothing = 0.01
-label = "RT"
+[bank.right]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
 
-# ------------------------------------------------------------
-#  BOTONES:  A B X Y  UP DOWN LEFT RIGHT  LS RS (clic sticks)  BACK START  (LB RB si no son de banco)
-#  mode: "momentary" (on mientras pulsas) o "toggle" (pulsa on / pulsa off)
-#  on / off: valores enviados (por defecto 127 / 0)
-# ------------------------------------------------------------
+[bank.down]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
 
-[[button]]
-input = "A"
-cc = 102
-label = "A"
+[bank.left]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
 
-[[button]]
-input = "B"
-cc = 103
-label = "B"
-
-[[button]]
-input = "X"
-cc = 104
+[bank.click]
 mode = "toggle"
-label = "X (toggle)"
+on = 127
+off = 0
+label = ""
 
-[[button]]
-input = "Y"
-cc = 105
-mode = "toggle"
-label = "Y (toggle)"
-
-[[button]]
-input = "UP"
-cc = 106
-label = "Cruceta arriba"
-
-[[button]]
-input = "DOWN"
-cc = 107
-label = "Cruceta abajo"
-
-[[button]]
-input = "LEFT"
-cc = 108
-label = "Cruceta izquierda"
-
-[[button]]
-input = "RIGHT"
-cc = 109
-label = "Cruceta derecha"
-
-[[button]]
-input = "LS"
-cc = 110
-mode = "toggle"
-label = "Clic stick izq"
-
-[[button]]
-input = "RS"
-cc = 111
-mode = "toggle"
-label = "Clic stick der"
-
-# ============================================================
-#  BANCOS PERSONALIZADOS
-#  Cada [[bank]] sustituye, solo en ese banco, los controles que
-#  menciona. Los que no menciona se heredan del layout de arriba.
-#  Ejemplo: si aquí defines "LX", se ignoran TODOS los mapeos
-#  generales de LX en ese banco.
-# ============================================================
-
-# Banco 2: ejes horizontales en modo pan (centro del stick = 64 = C)
 [[bank]]
 number = 2
+name = "Banco 2"
 
-[[bank.axis]]
-input = "LX"
-mode = "absolute"
-cc = 22
-deadzone = 0.10
-smoothing = 0.03
-label = "LS pan"
+[bank.x]
+mode = "relative"
+deadzone = 0.12
+curve = 2.0
+min = 0
+max = 127
+invert = false
+smoothing = 0.0
+speed = 6.0
+start = 0.0
+label = "LP"
+label_neg = ""
 
-[[bank.axis]]
-input = "RX"
-mode = "absolute"
-cc = 24
-deadzone = 0.10
-smoothing = 0.03
-label = "RS pan"
+[bank.y]
+mode = "relative"
+deadzone = 0.12
+curve = 2.0
+min = 0
+max = 127
+invert = false
+smoothing = 0.0
+speed = 0.6
+start = 0.0
+label = ""
+label_neg = ""
+
+[bank.up]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.right]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.down]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.left]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.click]
+mode = "toggle"
+on = 127
+off = 0
+label = ""
+
+[[bank]]
+number = 3
+name = "Banco 3"
+
+[bank.x]
+mode = "throws"
+deadzone = 0.12
+curve = 1.5
+min = 0
+max = 127
+invert = false
+smoothing = 0.02
+speed = 0.6
+start = 0.0
+label = ""
+label_neg = ""
+
+[bank.y]
+mode = "throws"
+deadzone = 0.12
+curve = 1.5
+min = 0
+max = 127
+invert = false
+smoothing = 0.02
+speed = 0.6
+start = 0.0
+label = ""
+label_neg = ""
+
+[bank.up]
+mode = "toggle"
+on = 127
+off = 0
+label = "Drive"
+
+[bank.right]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.down]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.left]
+mode = "momentary"
+on = 127
+off = 0
+label = ""
+
+[bank.click]
+mode = "toggle"
+on = 127
+off = 0
+label = ""

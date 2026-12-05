@@ -1,18 +1,57 @@
-"""Lógica de mapeo mando -> MIDI CC. No toca hardware, así que se puede testear."""
+"""Lógica de mapeo mando -> MIDI CC. No toca hardware, así que se puede testear.
+
+El mando se divide en dos MITADES iguales (izquierda y derecha). Cada mitad
+muestra un BANCO (medio banco): stick X, stick Y, clic del stick y 4 botones
+por posición (arriba, derecha, abajo, izquierda).
+
+- Un banco envía siempre por SU canal MIDI (channel + número - 1) y con los
+  mismos CC, esté en la mitad que esté. Así se mapea una vez en Ableton y
+  funciona en cualquier lado. En la izquierda los 4 botones son la cruceta;
+  en la derecha, Y B A X.
+- LB / RB: banco siguiente en la mitad izquierda / derecha.
+  LT / RT: banco anterior. Se salta el banco que tiene la otra mitad.
+- El primer valor de cada control se registra sin enviarse (priming), para
+  no mover parámetros de Ableton al arrancar o al cambiar de modo.
+"""
 from __future__ import annotations
 
+import json
 import math
+import os
+import threading
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-STICK_AXES = ("LX", "LY", "RX", "RY")
-TRIGGER_AXES = ("LT", "RT")
-AXES = STICK_AXES + TRIGGER_AXES
-BUTTONS = ("A", "B", "X", "Y", "LB", "RB", "BACK", "START", "LS", "RS",
-           "UP", "DOWN", "LEFT", "RIGHT")
-AXIS_MODES = ("absolute", "positive", "negative", "relative")
+MAX_BANKS = 8
+SIDES = ("L", "R")
+AXIS_SLOTS = ("x", "y")
+BUTTON_SLOTS = ("up", "right", "down", "left", "click")
+# Control físico que ocupa cada hueco del banco según la mitad.
+PHYSICAL = {
+    "L": {"x": "LX", "y": "LY", "up": "UP", "right": "RIGHT", "down": "DOWN", "left": "LEFT", "click": "LS"},
+    "R": {"x": "RX", "y": "RY", "up": "Y", "right": "B", "down": "A", "left": "X", "click": "RS"},
+}
+NAV = {"L": ("LB", "LT"), "R": ("RB", "RT")}  # (siguiente, anterior)
+TRIGGER_ON, TRIGGER_OFF = 0.6, 0.3            # umbral de gatillo con histéresis
+# CC de cada hueco (iguales en todos los bancos; cambia el canal).
+# Ejes: (principal / dirección positiva, dirección negativa en modo throws).
+AXIS_CC = {"x": (20, 21), "y": (22, 23)}
+BUTTON_CC = {"up": 102, "right": 103, "down": 104, "left": 105, "click": 106}
+AXIS_MODES = ("absolute", "throws", "relative")
 BUTTON_MODES = ("momentary", "toggle")
+
+# Rango permitido de cada ajuste numérico: (mínimo, máximo, ¿entero?)
+AXIS_LIMITS = {
+    "deadzone": (0.0, 0.95, False),
+    "curve": (0.1, 5.0, False),
+    "min": (0, 127, True),
+    "max": (0, 127, True),
+    "smoothing": (0.0, 2.0, False),
+    "speed": (0.01, 20.0, False),
+    "start": (0.0, 1.0, False),
+}
+BUTTON_LIMITS = {"on": (0, 127, True), "off": (0, 127, True)}
 
 
 class ConfigError(ValueError):
@@ -27,9 +66,7 @@ class PadState:
 
 @dataclass
 class AxisMap:
-    input: str
-    cc: int
-    mode: str = "absolute"
+    mode: str = "throws"
     deadzone: float = 0.12
     curve: float = 1.0
     min: int = 0
@@ -38,17 +75,33 @@ class AxisMap:
     smoothing: float = 0.0
     speed: float = 0.6
     start: float = 0.0
-    label: str = ""
+    label: str = ""       # nombre (o dirección positiva en throws: derecha / arriba)
+    label_neg: str = ""   # solo throws: dirección negativa (izquierda / abajo)
 
 
 @dataclass
 class ButtonMap:
-    input: str
-    cc: int
     mode: str = "momentary"
     on: int = 127
     off: int = 0
     label: str = ""
+
+
+@dataclass
+class Bank:
+    number: int
+    name: str = ""
+    axes: dict = field(default_factory=dict)     # "x"/"y" -> AxisMap
+    buttons: dict = field(default_factory=dict)  # hueco -> ButtonMap
+
+
+def default_bank(number: int) -> Bank:
+    return Bank(
+        number=number,
+        name=f"Banco {number}",
+        axes={s: AxisMap(mode="throws", curve=1.5, smoothing=0.02) for s in AXIS_SLOTS},
+        buttons={s: ButtonMap(mode="toggle" if s == "click" else "momentary") for s in BUTTON_SLOTS},
+    )
 
 
 @dataclass
@@ -57,25 +110,14 @@ class Config:
     channel: int = 1
     rate_hz: float = 250.0
     controller: int | None = None
-    bank_count: int = 1
-    bank_next: str | None = None
-    bank_prev: str | None = None
     rumble: bool = True
-    axes: list = field(default_factory=list)
-    buttons: list = field(default_factory=list)
-    # banco (0-based) -> (ejes, botones) que sustituyen a los generales
-    # para las entradas que mencionan; el resto se hereda.
-    overrides: dict = field(default_factory=dict)
+    banks: dict = field(default_factory=dict)  # número (1..8) -> Bank
 
-    def layout(self, bank: int) -> tuple[list, list]:
-        ov = self.overrides.get(bank)
-        if not ov:
-            return self.axes, self.buttons
-        ov_axes, ov_buttons = ov
-        a_in = {m.input for m in ov_axes}
-        b_in = {m.input for m in ov_buttons}
-        return ([m for m in self.axes if m.input not in a_in] + ov_axes,
-                [m for m in self.buttons if m.input not in b_in] + ov_buttons)
+
+def default_config() -> Config:
+    cfg = Config()
+    cfg.banks = {1: default_bank(1), 2: default_bank(2)}
+    return cfg
 
 
 @dataclass(frozen=True)
@@ -89,6 +131,8 @@ class MidiEvent:
 # ---------------------------------------------------------------- config
 
 def _check_keys(table: dict, allowed: set, where: str) -> None:
+    if not isinstance(table, dict):
+        raise ConfigError(f"{where}: debe ser una tabla")
     unknown = set(table) - allowed
     if unknown:
         raise ConfigError(f"{where}: clave(s) desconocida(s): {', '.join(sorted(unknown))}")
@@ -105,9 +149,9 @@ def _num(table, key, default, lo, hi, where, integer=False):
 
 def _choice(table, key, default, options, where):
     v = table.get(key, default)
-    if not isinstance(v, str) or v.upper() not in [o.upper() for o in options]:
+    if not isinstance(v, str) or v.lower() not in options:
         raise ConfigError(f"{where}: '{key}' = {v!r} no válido. Opciones: {', '.join(options)}")
-    return next(o for o in options if o.upper() == v.upper())
+    return v.lower()
 
 
 def _bool(table, key, default, where):
@@ -124,103 +168,67 @@ def _str(table, key, default, where):
     return v
 
 
-_AXIS_KEYS = set(AxisMap.__dataclass_fields__)
-_BUTTON_KEYS = set(ButtonMap.__dataclass_fields__)
-
-
-def _parse_axis(t: dict, w: str) -> AxisMap:
-    _check_keys(t, _AXIS_KEYS, w)
-    m = AxisMap(
-        input=_choice(t, "input", "", AXES, w),
-        cc=_num(t, "cc", 0, 0, 127, w, integer=True),
-        mode=_choice(t, "mode", "absolute", AXIS_MODES, w),
-        deadzone=_num(t, "deadzone", 0.12, 0.0, 0.95, w),
-        curve=_num(t, "curve", 1.0, 0.1, 5.0, w),
-        min=_num(t, "min", 0, 0, 127, w, integer=True),
-        max=_num(t, "max", 127, 0, 127, w, integer=True),
-        invert=_bool(t, "invert", False, w),
-        smoothing=_num(t, "smoothing", 0.0, 0.0, 2.0, w),
-        speed=_num(t, "speed", 0.6, 0.01, 20.0, w),
-        start=_num(t, "start", 0.0, 0.0, 1.0, w),
-        label=_str(t, "label", "", w),
+def _parse_axis(t: dict, base: AxisMap, w: str) -> AxisMap:
+    _check_keys(t, {f.name for f in fields(AxisMap)}, w)
+    kw = {k: _num(t, k, getattr(base, k), lo, hi, w, integer)
+          for k, (lo, hi, integer) in AXIS_LIMITS.items()}
+    return AxisMap(
+        mode=_choice(t, "mode", base.mode, AXIS_MODES, w),
+        invert=_bool(t, "invert", base.invert, w),
+        label=_str(t, "label", base.label, w),
+        label_neg=_str(t, "label_neg", base.label_neg, w),
+        **kw,
     )
-    if m.input in TRIGGER_AXES and m.mode == "negative":
-        raise ConfigError(f"{w}: los gatillos no tienen dirección negativa")
-    return m
 
 
-def _parse_button(t: dict, w: str, reserved: set) -> ButtonMap:
-    _check_keys(t, _BUTTON_KEYS, w)
-    m = ButtonMap(
-        input=_choice(t, "input", "", BUTTONS, w),
-        cc=_num(t, "cc", 0, 0, 127, w, integer=True),
-        mode=_choice(t, "mode", "momentary", BUTTON_MODES, w),
-        on=_num(t, "on", 127, 0, 127, w, integer=True),
-        off=_num(t, "off", 0, 0, 127, w, integer=True),
-        label=_str(t, "label", "", w),
+def _parse_button(t: dict, base: ButtonMap, w: str) -> ButtonMap:
+    _check_keys(t, {f.name for f in fields(ButtonMap)}, w)
+    return ButtonMap(
+        mode=_choice(t, "mode", base.mode, BUTTON_MODES, w),
+        on=_num(t, "on", base.on, 0, 127, w, integer=True),
+        off=_num(t, "off", base.off, 0, 127, w, integer=True),
+        label=_str(t, "label", base.label, w),
     )
-    if m.input in reserved:
-        raise ConfigError(f"{w}: {m.input} está reservado para cambiar de banco")
-    return m
-
-
-def _check_unique_cc(axes: list, buttons: list, where: str) -> None:
-    used: dict[int, str] = {}
-    for m in axes + buttons:
-        name = f"{m.input} ({m.label or m.mode})"
-        if m.cc in used:
-            raise ConfigError(f"{where}: CC {m.cc} lo usan a la vez {used[m.cc]} y {name}")
-        used[m.cc] = name
 
 
 def parse_config(data: dict) -> Config:
-    _check_keys(data, {"midi", "general", "banks", "axis", "button", "bank"}, "config")
+    _check_keys(data, {"midi", "general", "bank"}, "config")
     cfg = Config()
 
     midi = data.get("midi", {})
     _check_keys(midi, {"port", "channel"}, "[midi]")
     cfg.port = _str(midi, "port", cfg.port, "[midi]")
-    cfg.channel = _num(midi, "channel", 1, 1, 16, "[midi]", integer=True)
+    cfg.channel = _num(midi, "channel", 1, 1, 17 - MAX_BANKS, "[midi]", integer=True)
 
     gen = data.get("general", {})
-    _check_keys(gen, {"rate_hz", "controller"}, "[general]")
+    _check_keys(gen, {"rate_hz", "controller", "rumble"}, "[general]")
     cfg.rate_hz = _num(gen, "rate_hz", 250, 30, 1000, "[general]")
-    ctrl = gen.get("controller", "auto")
-    if ctrl == "auto":
+    if gen.get("controller", "auto") == "auto":
         cfg.controller = None
     else:
         cfg.controller = _num(gen, "controller", 0, 0, 3, "[general]", integer=True)
+    cfg.rumble = _bool(gen, "rumble", True, "[general]")
 
-    banks = data.get("banks", {})
-    _check_keys(banks, {"count", "next", "prev", "rumble"}, "[banks]")
-    cfg.bank_count = _num(banks, "count", 1, 1, 16, "[banks]", integer=True)
-    for attr in ("next", "prev"):
-        v = banks.get(attr, "")
-        val = None if v == "" else _choice(banks, attr, v, BUTTONS, "[banks]")
-        setattr(cfg, f"bank_{attr}", val)
-    cfg.rumble = _bool(banks, "rumble", True, "[banks]")
-    if cfg.channel + cfg.bank_count - 1 > 16:
-        raise ConfigError("[banks]: channel + count - 1 no puede pasar de 16 (cada banco usa un canal MIDI)")
-
-    reserved = {cfg.bank_next, cfg.bank_prev} - {None}
-    cfg.axes = [_parse_axis(t, f"[[axis]] #{n}") for n, t in enumerate(data.get("axis", []), 1)]
-    cfg.buttons = [_parse_button(t, f"[[button]] #{n}", reserved)
-                   for n, t in enumerate(data.get("button", []), 1)]
-    _check_unique_cc(cfg.axes, cfg.buttons, "layout general")
-
-    for n, bt in enumerate(data.get("bank", []), 1):
-        w = f"[[bank]] #{n}"
-        _check_keys(bt, {"number", "axis", "button"}, w)
-        num = _num(bt, "number", 0, 1, cfg.bank_count, w, integer=True)
-        if num - 1 in cfg.overrides:
-            raise ConfigError(f"{w}: el banco {num} ya está definido en otro [[bank]]")
+    for i, bt in enumerate(data.get("bank", []), 1):
+        w = f"[[bank]] #{i}"
+        _check_keys(bt, {"number", "name"} | set(AXIS_SLOTS) | set(BUTTON_SLOTS), w)
+        num = _num(bt, "number", 0, 1, MAX_BANKS, w, integer=True)
+        if num in cfg.banks:
+            raise ConfigError(f"{w}: el banco {num} está repetido")
+        base = default_bank(num)
         wb = f"banco {num}"
-        ov_axes = [_parse_axis(t, f"{wb} [[bank.axis]] #{i}") for i, t in enumerate(bt.get("axis", []), 1)]
-        ov_buttons = [_parse_button(t, f"{wb} [[bank.button]] #{i}", reserved)
-                      for i, t in enumerate(bt.get("button", []), 1)]
-        cfg.overrides[num - 1] = (ov_axes, ov_buttons)
-        _check_unique_cc(*cfg.layout(num - 1), wb)
+        cfg.banks[num] = Bank(
+            number=num,
+            name=_str(bt, "name", base.name, w),
+            axes={s: _parse_axis(bt.get(s, {}), base.axes[s], f"{wb} [{s}]") for s in AXIS_SLOTS},
+            buttons={s: _parse_button(bt.get(s, {}), base.buttons[s], f"{wb} [{s}]") for s in BUTTON_SLOTS},
+        )
 
+    # Siempre al menos 2 bancos: uno por mitad.
+    n = 1
+    while len(cfg.banks) < 2:
+        cfg.banks.setdefault(n, default_bank(n))
+        n += 1
     return cfg
 
 
@@ -233,6 +241,64 @@ def load_config(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"Error de sintaxis en {path}: {e}")
     return parse_config(data)
+
+
+_HEADER = """\
+# ============================================================
+#  PadMIDI - configuración
+#  La ventana de PadMIDI reescribe este archivo al guardar:
+#  las notas que añadas a mano (líneas con #) se pierden.
+#
+#  Mitades: izquierda = stick izq + cruceta + clic LS
+#           derecha   = stick der + Y B A X + clic RS
+#  LB / RB = banco siguiente,  LT / RT = banco anterior.
+#  Cada banco envía por su canal MIDI (channel + número - 1)
+#  y con los mismos CC, esté en la mitad que esté:
+#    stick X: CC20 (derecha / valor)  CC21 (izquierda, throws)
+#    stick Y: CC22 (arriba / valor)   CC23 (abajo, throws)
+#    botones: arriba 102, derecha 103, abajo 104, izquierda 105, clic 106
+#
+#  Ejes  mode: "absolute" (centro 64), "throws" (0 en reposo,
+#              un CC por dirección), "relative" (knob, se queda)
+#  Botones mode: "momentary" (hold) o "toggle"
+# ============================================================
+"""
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, float):
+        return repr(round(v, 4))
+    return str(v)
+
+
+def dump_config(cfg: Config) -> str:
+    out = [_HEADER, "[midi]",
+           f"port = {_toml_value(cfg.port)}",
+           f"channel = {cfg.channel}", "",
+           "[general]",
+           f"rate_hz = {_toml_value(float(cfg.rate_hz))}",
+           f"controller = {_toml_value('auto' if cfg.controller is None else cfg.controller)}",
+           f"rumble = {_toml_value(cfg.rumble)}", ""]
+    for num in sorted(cfg.banks):
+        b = cfg.banks[num]
+        out += ["", "[[bank]]", f"number = {num}", f"name = {_toml_value(b.name)}"]
+        for slot in AXIS_SLOTS + BUTTON_SLOTS:
+            m = b.axes[slot] if slot in AXIS_SLOTS else b.buttons[slot]
+            out.append(f"\n[bank.{slot}]")
+            out += [f"{f.name} = {_toml_value(getattr(m, f.name))}" for f in fields(m)]
+    return "\n".join(out) + "\n"
+
+
+def save_config(cfg: Config, path: str | Path) -> None:
+    """Guarda de forma atómica (no deja el archivo a medias si algo falla)."""
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(dump_config(cfg), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- engine
@@ -248,103 +314,248 @@ def _clamp01(v: float) -> float:
     return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
 
 
+def _scale(m: AxisMap, v: float) -> int:
+    return round(m.min + v * (m.max - m.min))
+
+
 class Engine:
     """Convierte estados del mando en eventos MIDI CC.
 
-    - Cada banco usa su propio canal MIDI (channel + banco), así el mismo
-      control mapea a cosas distintas en Ableton según el banco.
-    - El primer valor de cada control se registra sin enviarse, para no
-      mover parámetros de Ableton al arrancar o al cambiar de banco.
+    Es seguro usarlo desde dos hilos (bucle MIDI y ventana): todos los métodos
+    públicos toman `self.lock`. La ventana solo cambia la configuración a
+    través de los métodos de abajo (`edit`, `select`, `add_bank`...).
     """
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.bank = 0
-        self.bank_changed = False
+        self.lock = threading.RLock()
+        nums = sorted(cfg.banks)
+        self.halves = {"L": nums[0], "R": nums[1]}
+        self.learn = False
+        self.changed_sides: list[str] = []   # mitades que cambiaron en el último update
+        self.pad: PadState | None = None
+        self.last_event: MidiEvent | None = None
         self._prev_buttons: frozenset = frozenset()
+        self._trig = {"LT": False, "RT": False}
+        self._pending: list[MidiEvent] = []  # eventos generados desde la ventana
         self._smooth: dict = {}
         self._accum: dict = {}
         self._toggle: dict = {}
         self._sent: dict = {}
 
-    @property
-    def channel(self) -> int:
-        return self.cfg.channel + self.bank
+    def channel(self, number: int) -> int:
+        return self.cfg.channel + number - 1
 
-    def _axis_value(self, key, m: AxisMap, raw: float, dt: float) -> float:
-        x = apply_deadzone(raw, m.deadzone)
-        x = math.copysign(abs(x) ** m.curve, x)
+    # ------------------------------------------------------------ bucle
 
-        if m.mode == "relative":
-            rate = -x if m.invert else x
-            acc = _clamp01(self._accum.get(key, m.start) + rate * m.speed * dt)
-            self._accum[key] = acc
-            return acc
+    def update(self, pad: PadState, dt: float) -> list[MidiEvent]:
+        with self.lock:
+            self.pad = pad
+            self.changed_sides = []
+            pressed = set(pad.buttons - self._prev_buttons)
+            self._prev_buttons = pad.buttons
+            for t in ("LT", "RT"):  # gatillos como botones, con histéresis
+                v = pad.axes.get(t, 0.0)
+                if not self._trig[t] and v >= TRIGGER_ON:
+                    self._trig[t] = True
+                    pressed.add(t)
+                elif self._trig[t] and v <= TRIGGER_OFF:
+                    self._trig[t] = False
 
-        if m.mode == "absolute":
-            v = x if m.input in TRIGGER_AXES else (x + 1.0) / 2.0
-        elif m.mode == "positive":
-            v = max(x, 0.0)
-        else:  # negative
-            v = max(-x, 0.0)
-        if m.invert:
-            v = 1.0 - v
+            events, self._pending = self._pending, []
+            for side in SIDES:
+                nxt, prv = NAV[side]
+                step = (nxt in pressed) - (prv in pressed)
+                if step:
+                    new = self._cycle(side, step)
+                    if new != self.halves[side]:
+                        events += self._release(self.halves[side])
+                        self.halves[side] = new
+                        self.changed_sides.append(side)
 
-        if m.smoothing > 0.0:
-            s = self._smooth.get(key, v)
-            s += (v - s) * (1.0 - math.exp(-dt / m.smoothing))
-            self._smooth[key] = s
-            v = s
-        return v
+            candidates = []  # (key, value, delta, event)
+            for side in SIDES:
+                self._side(side, pad, pressed, dt, candidates)
+            if self.learn and candidates:
+                # Modo aprendizaje: solo el control que más se ha movido, para
+                # que el MIDI Map de Ableton no pille el eje equivocado.
+                candidates = [max(candidates, key=lambda c: c[2])]
+            for key, val, _, _ in candidates:
+                self._sent[key] = val
+            events += [c[3] for c in candidates]
+            if events:
+                self.last_event = events[-1]
+            return events
 
-    def update(self, pad: PadState, dt: float, learn: bool = False) -> list[MidiEvent]:
-        cfg = self.cfg
-        self.bank_changed = False
-        pressed = pad.buttons - self._prev_buttons
-        self._prev_buttons = pad.buttons
+    def disconnected(self) -> None:
+        with self.lock:
+            self.pad = None
 
-        if cfg.bank_count > 1:
-            if cfg.bank_next in pressed:
-                self.bank = (self.bank + 1) % cfg.bank_count
-                self.bank_changed = True
-            if cfg.bank_prev in pressed:
-                self.bank = (self.bank - 1) % cfg.bank_count
-                self.bank_changed = True
+    def _cycle(self, side: str, step: int) -> int:
+        other = self.halves["R" if side == "L" else "L"]
+        avail = [n for n in sorted(self.cfg.banks) if n != other]
+        cur = self.halves[side]
+        if len(avail) <= 1:
+            return cur
+        return avail[(avail.index(cur) + step) % len(avail)]
 
-        b = self.bank
-        ch = self.channel
-        axes, buttons = cfg.layout(b)
-        candidates = []  # (key, value, delta, event)
+    def _side(self, side, pad, pressed, dt, candidates) -> None:
+        bank = self.cfg.banks[self.halves[side]]
+        n, ch, phys = bank.number, self.channel(bank.number), PHYSICAL[side]
 
-        for i, m in enumerate(axes):
-            key = (b, "a", i)
-            v = self._axis_value(key, m, pad.axes.get(m.input, 0.0), dt)
-            val = round(m.min + v * (m.max - m.min))
-            self._offer(candidates, key, val, MidiEvent(ch, m.cc, val, m.label or f"{m.input} {m.mode}"))
+        for slot in AXIS_SLOTS:
+            m = bank.axes[slot]
+            cc_pos, cc_neg = AXIS_CC[slot]
+            name = m.label or f"{bank.name} {slot.upper()}"
+            x = apply_deadzone(pad.axes.get(phys[slot], 0.0), m.deadzone)
+            x = math.copysign(abs(x) ** m.curve, x)
+            if m.invert:
+                x = -x
+            if m.mode == "relative":
+                key = (n, slot, "+")
+                acc = _clamp01(self._accum.get(key, m.start) + x * m.speed * dt)
+                self._accum[key] = acc
+                val = _scale(m, acc)
+                self._offer(candidates, key, val, MidiEvent(ch, cc_pos, val, name))
+                continue
+            if m.smoothing > 0.0:
+                s = self._smooth.get((n, slot), x)
+                s += (x - s) * (1.0 - math.exp(-dt / m.smoothing))
+                self._smooth[(n, slot)] = x = s
+            if m.mode == "absolute":
+                val = _scale(m, (x + 1.0) / 2.0)
+                self._offer(candidates, (n, slot, "+"), val, MidiEvent(ch, cc_pos, val, name))
+            else:  # throws
+                vp, vn = _scale(m, max(x, 0.0)), _scale(m, max(-x, 0.0))
+                name_neg = m.label_neg or f"{bank.name} {slot.upper()}-"
+                self._offer(candidates, (n, slot, "+"), vp, MidiEvent(ch, cc_pos, vp, name))
+                self._offer(candidates, (n, slot, "-"), vn, MidiEvent(ch, cc_neg, vn, name_neg))
 
-        for i, m in enumerate(buttons):
-            key = (b, "b", i)
+        for slot in BUTTON_SLOTS:
+            m = bank.buttons[slot]
+            key = (n, slot, "b")
             if m.mode == "toggle":
-                if m.input in pressed:
+                if phys[slot] in pressed:
                     self._toggle[key] = not self._toggle.get(key, False)
                 on = self._toggle.get(key, False)
             else:
-                on = m.input in pad.buttons
+                on = phys[slot] in pad.buttons
             val = m.on if on else m.off
-            self._offer(candidates, key, val, MidiEvent(ch, m.cc, val, m.label or f"{m.input} {m.mode}"))
+            self._offer(candidates, key, val,
+                        MidiEvent(ch, BUTTON_CC[slot], val, m.label or f"{bank.name} {slot}"))
 
-        if learn and candidates:
-            # Modo aprendizaje: solo el control que más se ha movido, para que
-            # el MIDI Map de Ableton no pille el eje equivocado.
-            candidates = [max(candidates, key=lambda c: c[2])]
-
-        for key, val, _, _ in candidates:
-            self._sent[key] = val
-        return [c[3] for c in candidates]
-
-    def _offer(self, candidates, key, val, event):
+    def _offer(self, candidates, key, val, event) -> None:
         prev = self._sent.get(key)
         if prev is None:
             self._sent[key] = val  # primer valor: registrar sin enviar
         elif prev != val:
             candidates.append((key, val, abs(val - prev), event))
+
+    def _release(self, number: int) -> list[MidiEvent]:
+        """Al quitar un banco de una mitad, sus controles "vuelven a reposo"
+        como si soltaras el mando: throws a 0, centro a 64, hold a off.
+        Los knobs y toggles se quedan como estaban."""
+        bank = self.cfg.banks[number]
+        ch, out = self.channel(number), []
+
+        def send(key, val, cc, label):
+            if self._sent.get(key, val) != val:
+                self._sent[key] = val
+                out.append(MidiEvent(ch, cc, val, label))
+
+        for slot in AXIS_SLOTS:
+            m = bank.axes[slot]
+            if m.mode == "relative":
+                continue
+            self._smooth[(number, slot)] = 0.0
+            cc_pos, cc_neg = AXIS_CC[slot]
+            if m.mode == "absolute":
+                send((number, slot, "+"), _scale(m, 0.5), cc_pos, m.label)
+            else:
+                send((number, slot, "+"), _scale(m, 0.0), cc_pos, m.label)
+                send((number, slot, "-"), _scale(m, 0.0), cc_neg, m.label_neg)
+        for slot in BUTTON_SLOTS:
+            m = bank.buttons[slot]
+            if m.mode == "momentary":
+                send((number, slot, "b"), m.off, BUTTON_CC[slot], m.label)
+        return out
+
+    def _forget(self, number: int, slot: str | None = None) -> None:
+        """Olvida el estado de un banco (o de un hueco): vuelve a hacer priming."""
+        for d in (self._sent, self._smooth, self._accum, self._toggle):
+            for k in [k for k in d if k[0] == number and (slot is None or k[1] == slot)]:
+                del d[k]
+
+    # ------------------------------------------------------------ ventana
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "pad": self.pad,
+                "halves": dict(self.halves),
+                "sent": dict(self._sent),
+                "last": self.last_event,
+                "learn": self.learn,
+            }
+
+    def select(self, side: str, number: int) -> bool:
+        """Pone un banco concreto en una mitad (no puede estar en la otra)."""
+        with self.lock:
+            other = self.halves["R" if side == "L" else "L"]
+            if number not in self.cfg.banks or number == other:
+                return False
+            if number != self.halves[side]:
+                self._pending += self._release(self.halves[side])
+                self.halves[side] = number
+            return True
+
+    def add_bank(self) -> int | None:
+        with self.lock:
+            free = [n for n in range(1, MAX_BANKS + 1) if n not in self.cfg.banks]
+            if not free:
+                return None
+            self.cfg.banks[free[0]] = default_bank(free[0])
+            return free[0]
+
+    def remove_bank(self, side: str) -> int | None:
+        """Borra el banco de esa mitad y pone en su lugar otro libre.
+        Devuelve el número borrado, o None si no hay otro banco libre."""
+        with self.lock:
+            free = [n for n in sorted(self.cfg.banks) if n not in self.halves.values()]
+            if not free:
+                return None
+            old = self.halves[side]
+            self._pending += self._release(old)
+            self.halves[side] = free[0]
+            del self.cfg.banks[old]
+            self._forget(old)
+            return old
+
+    def rename(self, number: int, name: str) -> None:
+        with self.lock:
+            self.cfg.banks[number].name = name
+
+    def edit(self, number: int, slot: str, **changes) -> None:
+        """Cambia ajustes de un hueco. Los números se recortan a su rango.
+        Si cambia el modo, ese hueco vuelve a hacer priming."""
+        with self.lock:
+            bank = self.cfg.banks[number]
+            is_axis = slot in AXIS_SLOTS
+            m = bank.axes[slot] if is_axis else bank.buttons[slot]
+            limits = AXIS_LIMITS if is_axis else BUTTON_LIMITS
+            modes = AXIS_MODES if is_axis else BUTTON_MODES
+            for k, v in changes.items():
+                if k == "mode":
+                    if v not in modes:
+                        raise ValueError(f"modo no válido: {v}")
+                    if v != m.mode:
+                        m.mode = v
+                        self._forget(number, slot)
+                elif k in limits:
+                    lo, hi, integer = limits[k]
+                    v = min(max(v, lo), hi)
+                    setattr(m, k, int(round(v)) if integer else float(v))
+                elif k in ("label", "label_neg", "invert") and hasattr(m, k):
+                    setattr(m, k, v)
+                else:
+                    raise ValueError(f"ajuste desconocido: {k}")
