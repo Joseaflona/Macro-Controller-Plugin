@@ -1,8 +1,8 @@
 """Lógica de mapeo mando -> MIDI CC. No toca hardware, así que se puede testear.
 
 El mando se divide en dos MITADES iguales (izquierda y derecha). Cada mitad
-muestra un BANCO (medio banco): stick X, stick Y, clic del stick y 4 botones
-por posición (arriba, derecha, abajo, izquierda).
+muestra un BANCO (medio banco): stick X, stick Y y 4 botones por posición
+(arriba, derecha, abajo, izquierda).
 
 - Un banco envía siempre por SU canal MIDI (channel + número - 1) y con los
   mismos CC, esté en la mitad que esté. Así se mapea una vez en Ableton y
@@ -10,6 +10,9 @@ por posición (arriba, derecha, abajo, izquierda).
   en la derecha, Y B A X.
 - LB / RB: banco siguiente en la mitad izquierda / derecha.
   LT / RT: banco anterior. Se salta el banco que tiene la otra mitad.
+- Enlace de sticks: clic LS = el stick izquierdo mueve los dos sticks igual;
+  clic RS = el derecho mueve los dos y el izquierdo hace lo inverso. El otro
+  stick no hace nada. Pulsar el mismo clic lo quita; el otro clic cambia de modo.
 - El primer valor de cada control se registra sin enviarse (priming), para
   no mover parámetros de Ableton al arrancar o al cambiar de modo.
 """
@@ -26,18 +29,19 @@ from pathlib import Path
 MAX_BANKS = 8
 SIDES = ("L", "R")
 AXIS_SLOTS = ("x", "y")
-BUTTON_SLOTS = ("up", "right", "down", "left", "click")
+BUTTON_SLOTS = ("up", "right", "down", "left")
 # Control físico que ocupa cada hueco del banco según la mitad.
 PHYSICAL = {
-    "L": {"x": "LX", "y": "LY", "up": "UP", "right": "RIGHT", "down": "DOWN", "left": "LEFT", "click": "LS"},
-    "R": {"x": "RX", "y": "RY", "up": "Y", "right": "B", "down": "A", "left": "X", "click": "RS"},
+    "L": {"x": "LX", "y": "LY", "up": "UP", "right": "RIGHT", "down": "DOWN", "left": "LEFT"},
+    "R": {"x": "RX", "y": "RY", "up": "Y", "right": "B", "down": "A", "left": "X"},
 }
+LINK_BUTTON = {"L": "LS", "R": "RS"}  # clic del stick: activa el enlace de sticks
 NAV = {"L": ("LB", "LT"), "R": ("RB", "RT")}  # (siguiente, anterior)
 TRIGGER_ON, TRIGGER_OFF = 0.6, 0.3            # umbral de gatillo con histéresis
 # CC de cada hueco (iguales en todos los bancos; cambia el canal).
 # Ejes: (principal / dirección positiva, dirección negativa en modo throws).
 AXIS_CC = {"x": (20, 21), "y": (22, 23)}
-BUTTON_CC = {"up": 102, "right": 103, "down": 104, "left": 105, "click": 106}
+BUTTON_CC = {"up": 102, "right": 103, "down": 104, "left": 105}
 AXIS_MODES = ("absolute", "throws", "relative")
 BUTTON_MODES = ("momentary", "toggle")
 
@@ -100,7 +104,7 @@ def default_bank(number: int) -> Bank:
         number=number,
         name=f"Banco {number}",
         axes={s: AxisMap(mode="throws", curve=1.5, smoothing=0.02) for s in AXIS_SLOTS},
-        buttons={s: ButtonMap(mode="toggle" if s == "click" else "momentary") for s in BUTTON_SLOTS},
+        buttons={s: ButtonMap() for s in BUTTON_SLOTS},
     )
 
 
@@ -211,7 +215,8 @@ def parse_config(data: dict) -> Config:
 
     for i, bt in enumerate(data.get("bank", []), 1):
         w = f"[[bank]] #{i}"
-        _check_keys(bt, {"number", "name"} | set(AXIS_SLOTS) | set(BUTTON_SLOTS), w)
+        # "click" existía en versiones anteriores: ahora el clic es el enlace de sticks.
+        _check_keys(bt, {"number", "name", "click"} | set(AXIS_SLOTS) | set(BUTTON_SLOTS), w)
         num = _num(bt, "number", 0, 1, MAX_BANKS, w, integer=True)
         if num in cfg.banks:
             raise ConfigError(f"{w}: el banco {num} está repetido")
@@ -249,14 +254,16 @@ _HEADER = """\
 #  La ventana de PadMIDI reescribe este archivo al guardar:
 #  las notas que añadas a mano (líneas con #) se pierden.
 #
-#  Mitades: izquierda = stick izq + cruceta + clic LS
-#           derecha   = stick der + Y B A X + clic RS
+#  Mitades: izquierda = stick izq + cruceta
+#           derecha   = stick der + Y B A X
 #  LB / RB = banco siguiente,  LT / RT = banco anterior.
+#  Clic LS = el stick izq mueve los dos sticks (igual).
+#  Clic RS = el stick der mueve los dos (el izq, al revés).
 #  Cada banco envía por su canal MIDI (channel + número - 1)
 #  y con los mismos CC, esté en la mitad que esté:
 #    stick X: CC20 (derecha / valor)  CC21 (izquierda, throws)
 #    stick Y: CC22 (arriba / valor)   CC23 (abajo, throws)
-#    botones: arriba 102, derecha 103, abajo 104, izquierda 105, clic 106
+#    botones: arriba 102, derecha 103, abajo 104, izquierda 105
 #
 #  Ejes  mode: "absolute" (centro 64), "throws" (0 en reposo,
 #              un CC por dirección), "relative" (knob, se queda)
@@ -310,6 +317,21 @@ def apply_deadzone(x: float, dz: float) -> float:
     return math.copysign(min((a - dz) / (1.0 - dz), 1.0), x)
 
 
+def linked_axes(axes: dict, link: str | None) -> dict:
+    """Ejes que "ven" los bancos según el enlace de sticks.
+    "L": el stick izquierdo manda en los dos (igual).
+    "R": el derecho manda; el izquierdo recibe lo inverso.
+    El stick que no manda se ignora."""
+    if link is None:
+        return axes
+    out = dict(axes)
+    if link == "L":
+        out["RX"], out["RY"] = axes.get("LX", 0.0), axes.get("LY", 0.0)
+    else:
+        out["LX"], out["LY"] = -axes.get("RX", 0.0), -axes.get("RY", 0.0)
+    return out
+
+
 def _clamp01(v: float) -> float:
     return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
 
@@ -332,6 +354,8 @@ class Engine:
         nums = sorted(cfg.banks)
         self.halves = {"L": nums[0], "R": nums[1]}
         self.learn = False
+        self.link: str | None = None         # None, "L" (izq manda, igual) o "R" (der manda, inverso)
+        self.link_changed = False
         self.changed_sides: list[str] = []   # mitades que cambiaron en el último update
         self.pad: PadState | None = None
         self.last_event: MidiEvent | None = None
@@ -352,6 +376,7 @@ class Engine:
         with self.lock:
             self.pad = pad
             self.changed_sides = []
+            self.link_changed = False
             pressed = set(pad.buttons - self._prev_buttons)
             self._prev_buttons = pad.buttons
             for t in ("LT", "RT"):  # gatillos como botones, con histéresis
@@ -373,9 +398,15 @@ class Engine:
                         self.halves[side] = new
                         self.changed_sides.append(side)
 
+            for side in SIDES:
+                if LINK_BUTTON[side] in pressed:
+                    self.link = None if self.link == side else side
+                    self.link_changed = True
+
+            axes = linked_axes(pad.axes, self.link)
             candidates = []  # (key, value, delta, event)
             for side in SIDES:
-                self._side(side, pad, pressed, dt, candidates)
+                self._side(side, axes, pad, pressed, dt, candidates)
             if self.learn and candidates:
                 # Modo aprendizaje: solo el control que más se ha movido, para
                 # que el MIDI Map de Ableton no pille el eje equivocado.
@@ -399,7 +430,7 @@ class Engine:
             return cur
         return avail[(avail.index(cur) + step) % len(avail)]
 
-    def _side(self, side, pad, pressed, dt, candidates) -> None:
+    def _side(self, side, axes, pad, pressed, dt, candidates) -> None:
         bank = self.cfg.banks[self.halves[side]]
         n, ch, phys = bank.number, self.channel(bank.number), PHYSICAL[side]
 
@@ -407,7 +438,7 @@ class Engine:
             m = bank.axes[slot]
             cc_pos, cc_neg = AXIS_CC[slot]
             name = m.label or f"{bank.name} {slot.upper()}"
-            x = apply_deadzone(pad.axes.get(phys[slot], 0.0), m.deadzone)
+            x = apply_deadzone(axes.get(phys[slot], 0.0), m.deadzone)
             x = math.copysign(abs(x) ** m.curve, x)
             if m.invert:
                 x = -x
@@ -496,6 +527,7 @@ class Engine:
                 "sent": dict(self._sent),
                 "last": self.last_event,
                 "learn": self.learn,
+                "link": self.link,
             }
 
     def select(self, side: str, number: int) -> bool:

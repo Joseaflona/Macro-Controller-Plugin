@@ -12,21 +12,27 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
-from .engine import AXIS_CC, AXIS_SLOTS, BUTTON_CC, BUTTON_SLOTS, MAX_BANKS, PHYSICAL, Engine, dump_config
+from .engine import (AXIS_CC, AXIS_SLOTS, BUTTON_CC, BUTTON_SLOTS, LINK_BUTTON, MAX_BANKS, PHYSICAL,
+                     Engine, dump_config, linked_axes)
 
 BG, FIELD, FG, DIM, ACCENT, LINE = "#1e1e1e", "#333333", "#dddddd", "#8a8a8a", "#ff9f1c", "#555555"
+LINKED = "#4fc3f7"  # color del stick que sigue a otro
 FRAME_MS = 16
 SAVE_DELAY_MS = 600
 
 AXIS_MODES = {"absolute": "Centro 64 (pan)", "throws": "Throws (0 en reposo)", "relative": "Knob (se queda)"}
 BUTTON_MODES = {"momentary": "Hold (mientras pulsas)", "toggle": "Toggle (on / off)"}
-SIDE_TITLE = {"L": "MITAD IZQUIERDA    LB = siguiente · LT = anterior",
-              "R": "MITAD DERECHA    RB = siguiente · RT = anterior"}
+SIDE_TITLE = {"L": "MITAD IZQUIERDA    LB = siguiente · LT = anterior · clic LS = enlace",
+              "R": "MITAD DERECHA    RB = siguiente · RT = anterior · clic RS = enlace inverso"}
+LINK_TEXT = {"L": {"L": "⇄ Este stick mueve los dos (igual)",
+                   "R": "⇄ Lo mueve el stick derecho, al revés: este stick no hace nada"},
+             "R": {"L": "⇄ Lo mueve el stick izquierdo: este stick no hace nada",
+                   "R": "⇄ Este stick mueve los dos (el izquierdo, al revés)"}}
 SLOT_TITLE = {
     "L": {"x": "Stick izq ← →", "y": "Stick izq ↑ ↓", "up": "Cruceta ↑", "right": "Cruceta →",
-          "down": "Cruceta ↓", "left": "Cruceta ←", "click": "Clic LS"},
+          "down": "Cruceta ↓", "left": "Cruceta ←"},
     "R": {"x": "Stick der ← →", "y": "Stick der ↑ ↓", "up": "Y", "right": "B",
-          "down": "A", "left": "X", "click": "Clic RS"},
+          "down": "A", "left": "X"},
 }
 DIRS = {"x": ("→", "←"), "y": ("↑", "↓")}
 # (ajuste, texto, mínimo, máximo, paso)
@@ -193,6 +199,8 @@ class HalfPanel(ttk.Frame):
 
         ttk.Label(self, text=SIDE_TITLE[side], foreground=ACCENT,
                   font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.link_label = ttk.Label(self, text="", foreground=LINKED)
+        self.link_label.pack(anchor="w")
         head = ttk.Frame(self)
         head.pack(fill="x", pady=4)
         ttk.Label(head, text="Banco").pack(side="left")
@@ -234,15 +242,19 @@ class HalfPanel(ttk.Frame):
     def _draw(self, snap):
         pad, c = snap["pad"], self.canvas
         phys = PHYSICAL[self.side]
-        x = pad.axes.get(phys["x"], 0.0) if pad else 0.0
-        y = pad.axes.get(phys["y"], 0.0) if pad else 0.0
+        link = snap["link"]
+        axes = linked_axes(pad.axes, link) if pad else {}  # lo que recibe el banco
+        x, y = axes.get(phys["x"], 0.0), axes.get(phys["y"], 0.0)
         px, py = self.cx + x * self.r, self.cy - y * self.r
-        clicked = bool(pad and phys["click"] in pad.buttons)
+        clicked = bool(pad and LINK_BUTTON[self.side] in pad.buttons)
         dr = 13 if clicked else 9
         c.coords(self.dot, px - dr, py - dr, px + dr, py + dr)
+        color = FG if link is None else ACCENT if link == self.side else LINKED
+        c.itemconfig(self.dot, fill=color)
+        text = LINK_TEXT[self.side][link] if link else ""
+        if self.link_label.cget("text") != text:
+            self.link_label.config(text=text)
         bank = self.bank()
-        on = snap["sent"].get((self.number, "click", "b")) == bank.buttons["click"].on
-        c.itemconfig(self.dot, fill=ACCENT if on else FG)
         for slot, item in self.btn_items.items():
             lit = snap["sent"].get((self.number, slot, "b")) == bank.buttons[slot].on
             held = bool(pad and phys[slot] in pad.buttons)

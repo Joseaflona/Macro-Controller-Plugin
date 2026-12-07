@@ -76,6 +76,15 @@ def run_loop(engine: Engine, pad: XInputPad, midi: MidiOut | None, stop: threadi
                 if verbose:
                     print(f"  ch{ev.channel:<2} CC{ev.cc:<3} = {ev.value:<3}  {ev.label}")
 
+            if engine.link_changed:
+                link = engine.link
+                print({None: "Sticks independientes",
+                       "L": "Enlace: el stick izquierdo mueve los dos (igual)",
+                       "R": "Enlace: el stick derecho mueve los dos (el izquierdo, al revés)"}[link])
+                if cfg.rumble:  # un pulso largo en el lado que manda; en los dos al soltar
+                    for side in ([link] if link else ["L", "R"]):
+                        rumbler.pulses(side, 1, now, on=0.15)
+
             for side in engine.changed_sides:
                 n = engine.halves[side]
                 print(f"Mitad {side_name[side]}: banco {n} (canal MIDI {engine.channel(n)})")

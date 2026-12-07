@@ -79,11 +79,17 @@ class ButtonTests(unittest.TestCase):
         self.assertEqual(cc(e.update(pad(["UP"]), 0.01)), [(1, 102, 127)])
 
     def test_toggle_button(self):
-        e = engine()  # el clic del stick es toggle por defecto
+        e = engine()
+        e.edit(1, "left", mode="toggle")
         e.update(pad(), 0.01)
-        self.assertEqual(cc(e.update(pad(["LS"]), 0.01)), [(1, 106, 127)])
+        self.assertEqual(cc(e.update(pad(["LEFT"]), 0.01)), [(1, 105, 127)])
         self.assertEqual(e.update(pad(), 0.01), [])
-        self.assertEqual(cc(e.update(pad(["LS"]), 0.01)), [(1, 106, 0)])
+        self.assertEqual(cc(e.update(pad(["LEFT"]), 0.01)), [(1, 105, 0)])
+
+    def test_stick_clicks_send_no_midi(self):
+        e = engine()
+        e.update(pad(), 0.01)
+        self.assertEqual(e.update(pad(["LS"]), 0.01), [])
 
 
 class BankTests(unittest.TestCase):
@@ -137,11 +143,12 @@ class BankTests(unittest.TestCase):
 
     def test_toggle_state_travels_with_bank(self):
         e = engine(3)
+        e.edit(2, "up", mode="toggle")
         e.update(pad(), 0.01)
-        tap(e, "RS")                       # toggle del banco 2 -> on
+        tap(e, "Y")                        # toggle del banco 2 -> on
         tap(e, "RB")
         tap(e, "LB")                       # banco 2 a la izquierda
-        self.assertEqual(cc(e.update(pad(["LS"]), 0.01)), [(2, 106, 0)])  # sigue el estado: ahora off
+        self.assertEqual(cc(e.update(pad(["UP"]), 0.01)), [(2, 102, 0)])  # sigue el estado: ahora off
 
     def test_leaving_bank_releases_held_controls(self):
         e = engine(3, y=AxisMap(mode="throws", deadzone=0))
@@ -158,6 +165,45 @@ class BankTests(unittest.TestCase):
         e.update(pad(), 0.01)
         e.learn = True
         self.assertEqual([x.cc for x in e.update(pad(LX=0.1, LY=0.9), 0.01)], [22])
+
+
+class LinkTests(unittest.TestCase):
+    def make(self):
+        e = engine(x=AxisMap(mode="absolute", deadzone=0), y=AxisMap(mode="absolute", deadzone=0))
+        e.update(pad(), 0.01)
+        return e
+
+    def test_left_click_mirrors_left_stick_on_both(self):
+        e = self.make()
+        tap(e, "LS")
+        self.assertEqual(e.link, "L")
+        ev = e.update(pad(LX=1.0, RX=-1.0, RY=-1.0), 0.01)   # el stick derecho se ignora
+        self.assertEqual(sorted(cc(ev)), [(1, 20, 127), (2, 20, 127)])
+
+    def test_right_click_left_does_the_inverse(self):
+        e = self.make()
+        tap(e, "RS")
+        self.assertEqual(e.link, "R")
+        ev = e.update(pad(RX=1.0, RY=-1.0, LX=0.5), 0.01)    # der: abajo-derecha
+        self.assertEqual(sorted(cc(ev)), [(1, 20, 0), (1, 22, 127),   # izq: arriba-izquierda
+                                          (2, 20, 127), (2, 22, 0)])
+
+    def test_same_click_turns_off_other_click_switches(self):
+        e = self.make()
+        tap(e, "LS")
+        tap(e, "RS")
+        self.assertEqual(e.link, "R")
+        tap(e, "RS")
+        self.assertIsNone(e.link)
+        ev = e.update(pad(RX=1.0), 0.01)                     # vuelta a la normalidad
+        self.assertEqual(cc(ev), [(2, 20, 127)])
+
+    def test_link_change_is_reported(self):
+        e = self.make()
+        e.update(pad(["LS"]), 0.01)
+        self.assertTrue(e.link_changed)
+        e.update(pad(["LS"]), 0.01)
+        self.assertFalse(e.link_changed)
 
 
 class EditTests(unittest.TestCase):
@@ -221,6 +267,10 @@ class ConfigTests(unittest.TestCase):
     def test_bad_mode_rejected(self):
         with self.assertRaises(ConfigError):
             parse_config({"bank": [{"number": 1, "up": {"mode": "throws"}}]})
+
+    def test_old_click_slot_is_ignored(self):
+        c = parse_config({"bank": [{"number": 1, "click": {"mode": "toggle"}}]})
+        self.assertNotIn("click", c.banks[1].buttons)
 
     def test_shipped_config_loads(self):
         c = load_config(ROOT / "config.toml")

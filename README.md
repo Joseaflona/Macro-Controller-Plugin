@@ -19,9 +19,9 @@ El mando se divide en dos **mitades** que cambian de banco por separado:
 |---|---|---|
 | Stick | stick izquierdo | stick derecho |
 | 4 botones | cruceta ↑ → ↓ ← | Y B A X |
-| Clic | LS | RS |
 | Banco siguiente | **LB** | **RB** |
 | Banco anterior | **LT** (gatillo) | **RT** (gatillo) |
+| Clic del stick | **LS**: enlace igual | **RS**: enlace inverso |
 
 - Al arrancar hay **2 bancos**, uno en cada mitad. Con **+ Añadir banco** se crean más, hasta 8. Con solo 2 bancos, LB/LT/RB/RT no hacen nada.
 - Un banco no puede estar en las dos mitades a la vez: al cambiar, se salta el que tiene la otra mitad.
@@ -33,7 +33,17 @@ El mando se divide en dos **mitades** que cambian de banco por separado:
 | Stick ← → | 20 (o → en throws), 21 (← en throws) |
 | Stick ↑ ↓ | 22 (o ↑ en throws), 23 (↓ en throws) |
 | Botón ↑ / → / ↓ / ← | 102 / 103 / 104 / 105 |
-| Clic del stick | 106 |
+
+## Enlace de sticks
+
+Para mover los efectos de los dos sticks a la vez con un solo pulgar:
+
+- **Clic LS**: el stick izquierdo mueve los dos sticks exactamente igual. El stick derecho no hace nada.
+- **Clic RS**: el stick derecho mueve los dos, y el izquierdo hace lo inverso (derecho abajo-derecha = izquierdo arriba-izquierda). El stick izquierdo no hace nada.
+- Pulsar el mismo clic otra vez vuelve a la normalidad. Pulsar el otro clic cambia directamente de modo.
+- Al activarlo, vibra una vez el lado que manda; al quitarlo, vibran los dos. La ventana lo indica en azul.
+
+Cada banco aplica sus propios ajustes (modo, curva, rango…) al movimiento que recibe.
 
 ## La ventana
 
